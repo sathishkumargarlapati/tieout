@@ -237,4 +237,4 @@ def test_sql_in_the_snowflake_guide_is_snowflake_sql() -> None:
 
 
 def test_every_dialect_is_listed() -> None:
-    assert DIALECTS == ("duckdb", "snowflake")
+    assert DIALECTS == ("duckdb", "snowflake", "bigquery")
