@@ -21,9 +21,10 @@ an institution and date when any item it uses has not been reported. Items
 that appear only inside ``Exists``, ``ExistsNonNil`` or ``ExistsNonEmpty``
 are exempt, because those functions test for the item itself.
 
-The SQL is written for DuckDB by default. ``dialect="snowflake"`` and
-``dialect="bigquery"`` write the same checks in Snowflake SQL or BigQuery
-GoogleSQL: the same relations, columns and results.
+The SQL is written for DuckDB by default. ``dialect="snowflake"``,
+``dialect="bigquery"`` and ``dialect="databricks"`` write the same checks in
+Snowflake SQL, BigQuery GoogleSQL or Databricks SQL: the same relations,
+columns and results.
 """
 
 from __future__ import annotations
@@ -67,11 +68,23 @@ __all__ = [
 ITEMS_RELATION = "tieout_items"
 PERIODS_RELATION = "tieout_periods"
 
-DIALECTS = ("duckdb", "snowflake", "bigquery")
+DIALECTS = ("duckdb", "snowflake", "bigquery", "databricks")
 """The SQL dialects TieOut can write checks in."""
-_DIALECT_TITLES = {"duckdb": "DuckDB", "snowflake": "Snowflake", "bigquery": "BigQuery"}
-# BigQuery's names for the SQL types the checks use.
-_BIGQUERY_TYPES = {"DOUBLE": "FLOAT64", "VARCHAR": "STRING", "BOOLEAN": "BOOL", "INTEGER": "INT64"}
+_DIALECT_TITLES = {
+    "duckdb": "DuckDB",
+    "snowflake": "Snowflake",
+    "bigquery": "BigQuery",
+    "databricks": "Databricks",
+}
+# The dialects' names for the SQL types the checks use, where they differ from DuckDB's.
+_TYPES = {
+    "bigquery": {"DOUBLE": "FLOAT64", "VARCHAR": "STRING", "BOOLEAN": "BOOL", "INTEGER": "INT64"},
+    # Databricks accepts VARCHAR only with a length, such as VARCHAR(10).
+    "databricks": {"VARCHAR": "STRING", "INTEGER": "INT"},
+}
+# The dialects that write a string literal with backslash escapes. In both, '' does not
+# stand for a quote: in Databricks 'O''Hare' is two literals joined, giving OHare.
+_BACKSLASH_ESCAPES = ("bigquery", "databricks")
 
 # Value kinds used while compiling.
 NUM, TEXT, BOOL, DATE, ANY = "num", "text", "bool", "date", "any"
@@ -283,6 +296,10 @@ def _shift_sql(report_date: str, amount: int, unit: str, dialect: str) -> str:
     if dialect == "bigquery":
         # DATE_ADD keeps the DATE type; date + INTERVAL would give a DATETIME in BigQuery.
         return f"DATE_ADD({report_date}, INTERVAL {amount} {unit})"
+    if dialect == "databricks":
+        # add_months and date_add return a DATE.
+        function = "add_months" if unit == "MONTH" else "date_add"
+        return f"{function}({report_date}, {amount})"
     sign = "-" if amount < 0 else "+"
     return f"{report_date} {sign} INTERVAL {abs(amount)} {unit}"
 
@@ -461,6 +478,9 @@ class _CheckBuilder:
 
     def _ident(self, name: str) -> str:
         """A column name, quoted as an identifier."""
+        if self.dialect == "databricks":
+            # Databricks quotes identifiers with backticks, and a backtick inside one is doubled.
+            return "`" + name.replace("`", "``") + "`"
         if self.dialect != "bigquery":
             return _quote_ident(name)
         # BigQuery column names cannot contain @, /, [ or ], which item keys such as
@@ -478,17 +498,16 @@ class _CheckBuilder:
 
     def _literal(self, value: str) -> str:
         """A text value, quoted as a string literal."""
-        if self.dialect != "bigquery":
+        if self.dialect not in _BACKSLASH_ESCAPES:
             return _quote_literal(value)
-        # In BigQuery a backslash starts an escape, and '' does not escape a quote.
+        # In BigQuery and Databricks a backslash starts an escape, and '' does not escape
+        # a quote.
         escaped = value.replace("\\", "\\\\").replace("'", "\\'")
         return "'" + escaped.replace("\n", "\\n").replace("\r", "\\r") + "'"
 
     def _type(self, sql_type: str) -> str:
         """The dialect's name for a SQL type."""
-        if self.dialect == "bigquery":
-            return _BIGQUERY_TYPES.get(sql_type, sql_type)
-        return sql_type
+        return _TYPES.get(self.dialect, {}).get(sql_type, sql_type)
 
     def _cast(self, expression: str, sql_type: str) -> str:
         return f"CAST({expression} AS {self._type(sql_type)})"
@@ -499,14 +518,15 @@ class _CheckBuilder:
             # BigQuery cannot convert a FLOAT64 to BOOL or DATE at all, not even with
             # SAFE_CAST, so the value is made text first, as for Snowflake.
             return f"SAFE_CAST({self._cast(expression, 'VARCHAR')} AS {self._type(sql_type)})"
-        if self.dialect == "snowflake":
-            # Snowflake's TRY_CAST accepts only text, so the value is made text first.
-            expression = f"CAST({expression} AS VARCHAR)"
-        return f"TRY_CAST({expression} AS {sql_type})"
+        if self.dialect in ("snowflake", "databricks"):
+            # Snowflake's TRY_CAST accepts only text, and Databricks cannot convert a
+            # number to a DATE, so the value is made text first.
+            expression = self._cast(expression, "VARCHAR")
+        return f"TRY_CAST({expression} AS {self._type(sql_type)})"
 
     def _filtered(self, aggregate: str, condition: str) -> str:
         """``ANY_VALUE(i.value)`` or ``COUNT(*)`` over only the rows that meet ``condition``."""
-        if self.dialect in ("snowflake", "bigquery"):
+        if self.dialect != "duckdb":
             if aggregate == "count":
                 return f"COUNT(CASE WHEN {condition} THEN 1 END)"
             # MAX, not ANY_VALUE: ANY_VALUE could pick the NULL of a row the condition rejects.
@@ -606,10 +626,10 @@ class _CheckBuilder:
             level = _ADD if op in ("+", "-") else _MUL
             left, right = self.emit(node.left, NUM), self.emit(node.right, NUM)
             divisor = _wrap(right, level + 1)
-            if op == "/" and self.dialect in ("snowflake", "bigquery"):
-                # Snowflake and BigQuery stop the whole query on a division by zero. NULLIF
-                # makes it an error for that institution only, like any value that cannot
-                # be evaluated.
+            if op == "/" and self.dialect != "duckdb":
+                # Snowflake, BigQuery and Databricks stop the whole query on a division by
+                # zero. NULLIF makes it an error for that institution only, like any value
+                # that cannot be evaluated.
                 divisor = f"NULLIF({right.text}, 0)"
             text = f"{_wrap(left, level)} {op} {divisor}"
             return _Sql(text, level, NUM)
@@ -692,8 +712,25 @@ class _CheckBuilder:
             arity(1, 2)
             sql_name = "round" if f == "round" else "trunc"
             value = self.emit(args[0], NUM).text
-            if len(args) == 2:
-                return _Sql(f"{sql_name}({value}, {self._integer(args[1])})", _ATOM, NUM)
+            digits = self._integer(args[1]) if len(args) == 2 else None
+            if sql_name == "trunc" and self.dialect == "databricks":
+                # Databricks' trunc works only on dates, so a number is cut toward zero with
+                # floor or ceil, after moving the decimal point.
+                if digits is None:
+                    return _Sql(
+                        f"CASE WHEN {value} >= 0 THEN floor({value}) ELSE ceil({value}) END",
+                        _ATOM,
+                        NUM,
+                    )
+                scale = f"power(10, {digits})"
+                return _Sql(
+                    f"CASE WHEN {value} >= 0 THEN floor({value} * {scale}) / {scale} "
+                    f"ELSE ceil({value} * {scale}) / {scale} END",
+                    _ATOM,
+                    NUM,
+                )
+            if digits is not None:
+                return _Sql(f"{sql_name}({value}, {digits})", _ATOM, NUM)
             return _Sql(f"{sql_name}({value})", _ATOM, NUM)
         if f == "power":
             arity(2)
