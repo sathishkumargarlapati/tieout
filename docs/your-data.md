@@ -82,7 +82,7 @@ WHERE report_date = DATE '2026-09-30';
 
 Each query returns the institutions and report dates where its edit does not pass.
 
-To run the checks in Snowflake or BigQuery instead, see [Running the checks in Snowflake](snowflake.md) or [Running the checks in BigQuery](bigquery.md).
+To run the checks in Snowflake, BigQuery or Databricks instead, see [Running the checks in Snowflake](snowflake.md), [Running the checks in BigQuery](bigquery.md) or [Running the checks in Databricks](databricks.md).
 
 ## From Python
 
