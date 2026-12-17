@@ -21,6 +21,7 @@ from .compiler import (
     compile_edit,
     compile_edits,
 )
+from .dbt import DbtPackageError, write_dbt_package
 from .edits import DEFAULT_TYPES, Edit, filter_edits, read_edits_csv, write_edits_csv
 from .expr import FormulaSyntaxError, parse
 from .groundtruth import EditOutcome, GroundTruthReport, run_ground_truth
@@ -37,6 +38,7 @@ __all__ = [
     "CompileResult",
     "CompiledCheck",
     "DataError",
+    "DbtPackageError",
     "Edit",
     "EditOutcome",
     "Failure",
@@ -59,5 +61,6 @@ __all__ = [
     "read_taxonomy",
     "run_checks",
     "run_ground_truth",
+    "write_dbt_package",
     "write_edits_csv",
 ]

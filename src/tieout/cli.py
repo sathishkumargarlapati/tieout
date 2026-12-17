@@ -4,6 +4,7 @@
 
     tieout extract       TAXONOMY            read the edits from the FFIEC taxonomy
     tieout compile       EDITS               turn edits into readable SQL checks
+    tieout dbt           EDITS               turn edits into a package of dbt tests
     tieout check         --data FILE ...     run the checks against your data
     tieout mdrm          MDRM_FILE ITEM ...  look items up in the MDRM dictionary
     tieout bulk          BULK_ZIP            convert the FFIEC bulk Call Report data
@@ -26,6 +27,7 @@ import duckdb
 from ._version import __version__
 from .cdr import BULK_ITEMS_TABLE, BulkFormatError, load_bulk
 from .compiler import DIALECTS, compile_edits
+from .dbt import PACKAGE_NAME, DbtPackageError, write_dbt_package
 from .edits import DEFAULT_TYPES, Edit, EditFileError, filter_edits, read_edits_csv, write_edits_csv
 from .groundtruth import read_rssd_list, run_ground_truth
 from .mdrm import MdrmDictionary, MdrmFormatError
@@ -117,6 +119,20 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     _report_warnings(result.warnings)
     if args.out:
         _say(f"Wrote {args.out}")
+    return _EXIT_OK
+
+
+def _cmd_dbt(args: argparse.Namespace) -> int:
+    edits = _select_edits(_load_edits(args.edits, args.source), args.types, args.edits)
+    dictionary = _load_dictionary(args.mdrm)
+    result = compile_edits(edits, dictionary=dictionary, as_of=args.as_of, dialect=args.dialect)
+    _report_skipped(result.skipped)
+    _report_warnings(result.warnings)
+    written = write_dbt_package(result, args.out_dir, generated_from=Path(args.edits).name)
+    _say(
+        f"Wrote {len(result.checks)} edit test(s) and {len(written) - len(result.checks)} data "
+        f"test(s) to {args.out_dir}; {len(result.skipped)} edit(s) not compiled."
+    )
     return _EXIT_OK
 
 
@@ -341,6 +357,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compile_.set_defaults(handler=_cmd_compile)
 
+    dbt = commands.add_parser(
+        "dbt",
+        help="turn edits into a package of dbt tests",
+        description="Compile edits (a CSV file from 'tieout extract', or the taxonomy itself) "
+        "into a dbt package with one test per edit.",
+    )
+    dbt.add_argument("edits", help="an edits CSV file, or the taxonomy zip file or folder")
+    dbt.add_argument(
+        "--out-dir", default=PACKAGE_NAME, help=f"folder to write (default: ./{PACKAGE_NAME})"
+    )
+    dbt.add_argument("--types", type=_types, default=DEFAULT_TYPES, help=types_help)
+    dbt.add_argument("--source", help=source_help)
+    dbt.add_argument("--mdrm", help="MDRM.zip or MDRM_CSV.csv, to name the items")
+    dbt.add_argument("--as-of", type=_iso_date, help="report date for MDRM lookups")
+    dbt.add_argument(
+        "--dialect",
+        choices=DIALECTS,
+        default="duckdb",
+        help="the SQL dialect of your dbt project (default: duckdb)",
+    )
+    dbt.set_defaults(handler=_cmd_dbt)
+
     check_ = commands.add_parser(
         "check",
         help="run the checks against your data",
@@ -425,6 +463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         BulkFormatError,
         DataError,
+        DbtPackageError,
         EditFileError,
         MdrmFormatError,
         TaxonomyError,
